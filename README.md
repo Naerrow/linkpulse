@@ -32,18 +32,28 @@ Built and operated as a production service, with a focus on reliability and obse
 - CI/CD: GitHub Actions(빌드·테스트·GHCR 푸시) → ArgoCD + Image Updater(GitOps 배포) · 차트: Helm(`deploy/helm/linkpulse`)
 - 관측성: CloudWatch(구조화 로깅·지표·알람, 로그는 Fluent Bit) · 클러스터 안 Prometheus·Grafana(앱 지표, SLO 소진 알림 → Slack, [ADR 0008](docs/adr/0008-in-cluster-prometheus.md)) · 요청 로그는 오류·느린 요청 전부 + 나머지 1/100 표본([ADR 0009](docs/adr/0009-runtime-defaults-and-log-sampling.md))
 
-> 진행 단계: **P0~P4 완료(2026-10-07, Redis 캐시만 P5로 이관)** — 클라우드(ECS Fargate) 단독 운영 체계를 갖췄다. **P5 진행 중** — 한계 측정(0012)·클릭 집계 비동기화(0013) 완료, ECS→EKS(0014) 전환.
-> 다음은 **P5 AWS 완성**(Prometheus/Grafana) → **P6 하이브리드**(홈랩 k3s + VPN)
-> → **P7 온프레미스**(전부 집으로 이전). 최종적으로 셋 사이를 양방향으로 자유롭게 이전할 수 있게 만든다.
+**AWS 운영 단계(P5)**에서는 클릭 집계를 비동기로 전환하고 EKS에서 확장, 관측, 인프라 재구축을 검증했습니다. **하이브리드 단계(P6)**에서는 같은 이미지와 Helm 차트를 쓰는 홈랩 k3s 배포 기반을 마련했습니다. 홈랩 실환경 검증과 AWS 연동은 후속 단계입니다. [AWS 재측정](load/k6/results/0015-observability.md) · [홈랩 설계](docs/adr/0010-home-site.md)
 
 ## 운영 (operations)
 
 - 자동 배포: `main` 머지 시 GitHub Actions가 빌드·테스트 후 GHCR에 이미지(arm64+amd64)를 올리고, 클러스터 안의 Image Updater·ArgoCD가 롤링 배포한다(CI에 AWS 권한 없음). 롤백은 ArgoCD에서 이미지를 고정한다([ADR 0007](docs/adr/0007-ecs-to-eks.md))
 - 탐지: CloudWatch 알람(ALB 5xx·지연·RDS·클릭 큐) + 외부 카나리(Route53 헬스체크가 `/readyz`를 30초마다 호출) → Slack·SMS
-- **비밀번호 회전 자동 복구**: 회전이 일어나면 앱이 새 비밀번호를 런타임에 다시 읽어 스스로 회복한다. 실측 503 약 61초, 사람 개입 없음([ADR 0006](docs/adr/0006-runtime-db-credentials.md)). 이전에는 회전마다 수 시간~수 일 다운됐다
-- 백업: RDS 자동 백업 + 복원 리허설([ADR 0005](docs/adr/0005-backup-restore-dr.md), [`rds-restore.md`](docs/runbooks/rds-restore.md))
+- **비밀번호 회전 자동 복구**: DB 인증 실패가 발생하면 앱이 런타임에 새 비밀번호를 조회해 연결을 다시 맺는다. [ADR 0006](docs/adr/0006-runtime-db-credentials.md)
+- 백업과 복원 절차는 RDS 자동 백업과 시점 복원 런북으로 관리한다. [ADR 0005](docs/adr/0005-backup-restore-dr.md) · [복원 런북](docs/runbooks/rds-restore.md)
 - 장애 대응: 알람별 런북([`alarm-response.md`](docs/runbooks/alarm-response.md)), 실제 장애·GameDay 회고([`docs/postmortems/`](docs/postmortems/))
 - 부하: k6로 한도 안 p95 10ms, 한도 밖 429 보호, 클릭 집계 유실 0 확인([`load/k6/`](load/k6/))
+
+### 운영 검증 결과
+
+부하 수치는 서울 리전에서 수행한 단계별 k6 시험 결과입니다. p95는 ALB가 측정한 타깃 응답 시간입니다.
+
+| 항목 | 변경 및 검증 결과 | 근거 |
+| --- | --- | --- |
+| 클릭 집계 | 인기 링크 한 행의 동기 갱신을 SQS 배치 처리로 분리했다. 같은 **800 RPS**에서 p95가 **118.6 → 2.6ms**로 줄었다. | [기준선](load/k6/results/0012-baseline.md) · [SQS 적용 후 재측정](load/k6/results/0013-async-clicks.md) |
+| EKS 확장 | HPA가 **2 → 4 → 6파드**로 확장됐다. 인기 링크 **6,400 RPS 목표 단계**에서 ALB 처리량 **6,351.1 RPS**, p95 **61.1ms**, 서버 5xx **0건**을 기록했다. | [HPA 측정](load/k6/results/0014-eks.md) · [최종 재측정](load/k6/results/0015-observability.md) |
+| 로그 수집 | 정상 요청 로그를 **1/100** 표본화하고 100ms 이상 응답과 4xx·5xx는 모두 보존했다. **3,200 RPS** 분산 부하에서 로그량은 **138 → 1.7MB/분**, Fluent Bit CPU 합은 **369.5 → 15.6mCPU**로 줄었다. | [로그 표본화 실측](load/k6/results/0016-followups.md) |
+| DB 자격증명 회전 | 인증 실패 시 앱이 새 자격증명을 다시 읽도록 했다. 연결 수명을 30초로 설정한 ECS 회전 드릴에서 `/readyz` 503 발생 **약 61초** 뒤 사람 개입 없이 회복했다. | [회전 장애 종결 회고](docs/postmortems/2026-10-07-rotation-resolved-retro.md) |
+| 무트래픽 장애 탐지 | 전면 다운 드릴에서 `HealthyHostCount`의 **7분 공백**을 확인했다. Route 53 카나리를 적용한 드릴에서는 장애 시작 후 **3분 44초**에 ALB 5xx 알람, **5분 47초**에 카나리 전용 알람이 발화했다. | [무트래픽 장애 드릴](docs/adr/0004-notraffic-canary.md) |
 
 ## 로컬 실행
 
